@@ -1,0 +1,11 @@
+{
+  "sftp": {
+    "host": "ftp.scemi.fr",
+    "port": 22,
+    "username": "sam_bebe",
+    "password": "w7XcB5^ii6T44[uEYm8"
+  },
+  "server": {
+    "port": 3001
+  }
+}
