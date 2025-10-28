@@ -1,156 +1,204 @@
 import express from "express";
 import cors from "cors";
+import session from "express-session";
 import SftpClient from "ssh2-sftp-client";
+import mongoose from "mongoose";
+import bcrypt from "bcrypt";
+import File from "./models/File.js";
 import fs from "fs";
 import path from "path";
+import { Readable } from "stream";
 import { fileURLToPath } from "url";
-import tmp from "tmp-promise"; // npm i tmp-promise
-import mongoose from "mongoose";
-import File from "./models/File.js";
-
-const mongoUri = "mongodb+srv://henintsoarabekoto_db_user:piQyi6TrHSdv3Hmw@hentsucluster.zyjku43.mongodb.net/sftpviewer?retryWrites=true&w=majority&appName=hentsucluster";
-
-mongoose.connect(mongoUri)
-.then(() => console.log("✅ Connecté à MongoDB Atlas"))
-.catch(err => console.error("❌ Erreur MongoDB Atlas:", err));
-
-
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const app = express();
-app.use(cors());
-
-const sftp = new SftpClient();
+// ---------- CONFIG ----------
 const config = JSON.parse(fs.readFileSync("./config.json", "utf8"));
 
-// Connexion persistante SFTP
+// ---------- APP ----------
+const app = express();
+app.use(cors({ origin: "http://localhost:5173", credentials: true }));
+app.use(express.json());
+app.use(
+  session({
+    secret: "une_cle_secrete_au_hasard",
+    resave: false,
+    saveUninitialized: false,
+    cookie: { maxAge: 60 * 60 * 1000 },
+  })
+);
+
+// ---------- SFTP ----------
+const sftp = new SftpClient();
+
 async function ensureSftpConnected() {
   try {
-    await sftp.list('.'); // test simple
+    await sftp.list(".");
   } catch {
-    console.log('🔄 Reconnexion SFTP...');
+    console.log("🔄 Connexion SFTP...");
+    await sftp.end().catch(() => {});
     await sftp.connect(config.sftp);
+    console.log("✅ SFTP connecté");
   }
 }
 
-
-// --- API ---
-// Lister fichiers
-// Fonction pour synchroniser un dossier SFTP vers MongoDB
-// Fonction de secours pour gérer les erreurs de chemin
-async function safeList(sftp, currentPath) {
-  try {
-    console.log("🔍 Listing SFTP:", currentPath);
-    return await sftp.list(currentPath);
-  } catch (err) {
-    if (err.message.includes("No such file")) {
-      const fixed = path.dirname(currentPath);
-      console.warn(`⚠️ Chemin invalide (${currentPath}), retentative avec ${fixed}`);
-      return await sftp.list(fixed);
-    }
-    throw err;
-  }
+function normalizeSftpPath(p) {
+  if (!p) return "/";
+  p = p.replace(/\/+/g, "/");
+  if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+  return p;
 }
 
-// Fonction pour synchroniser un dossier SFTP vers MongoDB
+// ---------- MIDDLEWARE AUTH ----------
+function isAuthenticated(req, res, next) {
+  if (req.session?.user) return next();
+  return res.status(401).json({ error: "Non autorisé" });
+}
+
+// ---------- UTILISATEURS EN MEMOIRE ----------
+const password = 'admin123';
+const hash = await bcrypt.hash(password, 10);
+console.log(hash);
+
+
+const USERS = [
+  {
+    username: "admin",
+    // mot de passe : admin123
+    passwordHash: hash,
+  },
+];
+// ---------- SYNC SFTP → MONGO AVEC LOG ----------
 async function syncSftpToMongo(currentPath = "/") {
   await ensureSftpConnected();
+  console.log(`📂 Synchronisation du dossier: ${currentPath}`);
 
-  const files = await safeList(sftp, currentPath);
+  const items = await sftp.list(currentPath);
+  for (const item of items) {
+    const fullPath = path.posix.join(currentPath, item.name);
+    const doc = {
+      name: item.name,
+      type: item.type,
+      path: fullPath,
+      size: item.size,
+      modifyTime: item.modifyTime,
+    };
+    await File.updateOne({ path: doc.path }, { $set: doc }, { upsert: true });
+    console.log(`   🔹 ${doc.type === "d" ? "Dossier" : "Fichier"}: ${doc.path}`);
 
-const fileDocs = files.map(f => ({
-  name: f.name,
-  type: f.type,
-  path: "/" + path.posix.join(currentPath, f.name).replace(/^\/+/, ""),
-  size: f.size,
-  modifyTime: f.modifyTime
-}));
-
-
-  for (const doc of fileDocs) {
-    await File.updateOne(
-      { path: doc.path },
-      { $set: doc },
-      { upsert: true }
-    );
+    if (item.type === "d") {
+      await syncSftpToMongo(fullPath);
+    }
   }
-
-  return fileDocs;
 }
 
+// ---------- ROUTES ----------
+app.post("/api/login", async (req, res) => {
+  const { username, password } = req.body;
+  const user = USERS.find((u) => u.username === username);
+  if (!user) return res.status(401).json({ error: "Utilisateur inconnu" });
 
+  const match = await bcrypt.compare(password, user.passwordHash);
+  if (!match) return res.status(401).json({ error: "Mot de passe incorrect" });
 
-// API list
-app.get("/api/list", async (req, res) => {
-  const pathQuery = req.query.path || "/";
-  console.log("📂 Requête liste pour :", pathQuery);
+  req.session.user = { username: user.username };
+  res.json({ message: "Connecté" });
+});
+
+app.post("/api/logout", async (req, res) => {
+  req.session.destroy((err) => {
+    if (err) return res.status(500).json({ error: "Erreur déconnexion" });
+    res.json({ message: "Déconnecté" });
+  });
+});
+
+// Lister fichiers/dossiers et sync MongoDB
+// Charger les fichiers depuis MongoDB
+app.get("/api/list", isAuthenticated, async (req, res) => {
+  const pathQuery = normalizeSftpPath(req.query.path || "/");
+
   try {
-    let files = await File.find({ path: { $regex: `^${pathQuery}(/|$)` } })
-                          .sort({ type: -1, name: 1 });
+    // Vérifie si le dossier existe déjà en cache
+    let files = await File.find({
+      path: { $regex: `^${pathQuery === "/" ? "" : pathQuery}/[^/]+$` }
+    }).sort({ type: -1, name: 1 });
 
-    if (!files.length) {
-      console.log("⚠️ Aucune donnée Mongo, synchronisation SFTP...");
-      files = await syncSftpToMongo(pathQuery);
+    if (files.length === 0) {
+      // Si pas de cache, synchronise seulement ce dossier
+      await ensureSftpConnected();
+      const items = await sftp.list(pathQuery);
+
+      const docs = items.map(item => ({
+        name: item.name,
+        type: item.type,
+        path: path.posix.join(pathQuery, item.name),
+        size: item.size,
+        modifyTime: item.modifyTime
+      }));
+
+      for (const doc of docs) {
+        await File.updateOne({ path: doc.path }, { $set: doc }, { upsert: true });
+      }
+
+      files = docs;
+      console.log(`🔄 Dossier synchronisé depuis SFTP: ${pathQuery}`);
+    } else {
+      console.log(`📂 Chargé depuis MongoDB: ${pathQuery}`);
     }
 
     res.json(files);
   } catch (err) {
-    console.error("❌ Erreur dans /api/list:", err);
     res.status(500).json({ error: err.message });
   }
 });
 
 
-// Télécharger fichier (stream)
-app.get("/api/download", async (req, res) => {
-  const pathQuery = req.query.path;
+
+// Télécharger fichier
+// Télécharger fichier
+app.get("/api/download", isAuthenticated, async (req, res) => {
+  const filePath = normalizeSftpPath(req.query.path || "/");
+  const fileName = path.basename(filePath);
+
   try {
-    await ensureSftpConnected();
-    const fileName = path.basename(pathQuery);
+    await ensureSftpConnected(); // Toujours se connecter au SFTP
 
-    // Crée un fichier temporaire local
-    const tmpFile = await tmp.file();
-    await sftp.get(pathQuery, tmpFile.path);
+    const buffer = await sftp.get(filePath); // Récupère le fichier réel
+    const stream = Readable.from(buffer);
 
-    // Téléchargement via Express
-    res.download(tmpFile.path, fileName, async (err) => {
-      if (err) console.error("Erreur download:", err);
-      await tmpFile.cleanup(); // supprime le fichier temporaire
-    });
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.setHeader("Content-Type", "application/octet-stream");
+    stream.pipe(res);
+
+    stream.on("end", () => console.log(`⬇️ Fichier téléchargé: ${filePath}`));
   } catch (err) {
-    console.error('Erreur download:', err);
+    console.error(`❌ Erreur download ${filePath}:`, err.message);
     res.status(500).json({ error: err.message });
   }
 });
 
-// --- Servir frontend buildé ---
+
+// ---------- MONGO INIT ----------
+mongoose
+  .connect(config.mongoUri)
+  .then(() => console.log("✅ Connecté à MongoDB Atlas"))
+  .catch((err) => console.error("❌ Erreur MongoDB Atlas:", err));
+
+// ---------- SERVIR FRONTEND ----------
 app.use(express.static(path.join(__dirname, "../frontend/dist")));
+app.get("*", (req, res) =>
+  res.sendFile(path.join(__dirname, "../frontend/dist/index.html"))
+);
 
-// Toutes les autres routes → index.html
-app.get("*", (req, res) => {
-  res.sendFile(path.join(__dirname, "../frontend/dist/index.html"));
-});
-
-// Fermeture SFTP propre
+// ---------- FERMETURE SFTP ----------
 process.on("SIGINT", async () => {
   console.log("🔌 Fermeture SFTP...");
   await sftp.end();
   process.exit();
 });
 
-// Démarrer serveur
+// ---------- DEMARRAGE ----------
 app.listen(config.server.port, () =>
-  console.log(`🚀 Serveur complet sur http://localhost:${config.server.port}`)
+  console.log(`🚀 Serveur sur http://localhost:${config.server.port}`)
 );
-
-app.get("/api/sync", async (req, res) => {
-  const pathQuery = req.query.path || "/";
-  try {
-    const syncedFiles = await syncSftpToMongo(pathQuery);
-    res.json({ synced: syncedFiles.length });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});

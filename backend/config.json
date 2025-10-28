@@ -7,5 +7,6 @@
   },
   "server": {
     "port": 3001
-  }
+  },
+  "mongoUri": "mongodb+srv://henintsoarabekoto_db_user:piQyi6TrHSdv3Hmw@hentsucluster.zyjku43.mongodb.net/DataSftp?retryWrites=true&w=majority"
 }
